@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Food Court Swarm</title>
+<style>
+:root{font-family:system-ui,sans-serif;color:#183333;background:#edf4ef}
+*{box-sizing:border-box}body{margin:0}main{max-width:1160px;margin:auto;padding:24px}
+h1{font-size:clamp(25px,4vw,39px);margin:0;letter-spacing:-.04em}
+p{margin:7px 0 16px;color:#3c5957}
+.controls,.stats,.stage{background:#fffdf8;border:1px solid #c8d9d0;border-radius:14px}
+.controls{display:flex;flex-wrap:wrap;gap:14px 22px;padding:14px;margin-bottom:12px;align-items:end}
+label{display:grid;gap:5px;font-size:13px;font-weight:650}
+select,button{font:inherit;color:#183333;background:#fff;border:1px solid #a6beb2;border-radius:7px;padding:7px 9px}
+button{cursor:pointer}button.primary{background:#14675a;color:white;border-color:#14675a}
+input{accent-color:#14675a;width:125px;margin:4px 0}output{color:#14675a}
+.stage{overflow:auto}canvas{display:block;width:100%;min-width:760px;height:auto}
+.stats{display:flex;flex-wrap:wrap;gap:12px 26px;padding:12px;margin-top:12px;font-size:14px}
+.stats b{font-variant-numeric:tabular-nums}
+.legend{display:flex;gap:12px 18px;flex-wrap:wrap;font-size:13px;margin-top:12px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}
+details{margin-top:12px;font-size:14px}summary{cursor:pointer}
+@media(max-width:620px){main{padding:13px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Food Court Swarm</h1>
+<p>Watch groups arrive, look for a table and walk to their seats. Controls apply while the simulation runs.</p>
+<div class="controls">
+<label>Routing policy<select id="policy"><option value="0">Own zone only</option><option value="1" selected>Local visibility</option><option value="2">Central guidance</option></select></label>
+<label>Visibility radius <output id="radiusText" for="radius"></output><input id="radius" type="range" min="0" max="4" value="1"></label>
+<label>B4 demand <output id="demandText" for="demand"></output><input id="demand" type="range" min="1" max="6" value="3.5" step=".5"></label>
+<label>Dining time <output id="mealText" for="meal"></output><input id="meal" type="range" min="6" max="25" value="16"></label>
+<label>Playback speed<select id="speed"><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+<button type="button" class="primary" id="play">Pause</button>
+<button type="button" id="reset">Reset</button>
+</div>
+<div class="stage"><canvas id="view" width="1120" height="440" role="img" aria-label="Live top-down animation of groups moving among eight food court zones"></canvas></div>
+<div class="stats" aria-label="Live simulation metrics">
+<span>Time <b id="clock">0 min</b></span>
+<span>Waiting groups <b id="waiting">0</b></span>
+<span>Walking groups <b id="walking">0</b></span>
+<span>Seated groups <b id="seated">0</b></span>
+<span>Mean time to seat <b id="wait">—</b></span>
+</div>
+<div class="legend">
+<span><i class="dot" style="background:#147366"></i>Walking to a table</span>
+<span><i class="dot" style="background:#d05228"></i>Waiting for a suitable table</span>
+<span><i class="dot" style="background:#274a76"></i>Eating</span>
+<span><i class="dot" style="background:#899992"></i>Arriving or leaving</span>
+<span>One dot per person</span>
+</div>
+<details><summary>How the simulation works</summary>
+<p>Each zone has two 2-seat and two 4-seat tables. Groups of one to four people keep together. A group searches from its arrival zone and reserves the nearest suitable free table before walking to it. It releases the table after dining. B4 demand is a multiplier of the ordinary arrival rate and takes effect immediately. Changing dining time affects groups when they sit down. The visibility slider applies to local routing. Reset clears the floor and starts again with the same random seed at the current settings. The live model includes walking time and runs independently of the batch experiment.</p>
+</details>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const canvas = byId("view");
+const context = canvas.getContext("2d");
+const policy = byId("policy"), radius = byId("radius"), demand = byId("demand");
+const meal = byId("meal"), speed = byId("speed");
+const ZONES = 8, HOT = 3, CORRIDOR = 275, BASE_DEMAND = 0.16;
+const STEP = 0.04, WALK_SPEED = 180;
+const zoneX = zone => 18 + zone * 136;
+const center = zone => zoneX(zone) + 66;
+let minute, groups, tables, randomState, seatedCount, seatingTime, running, accumulator;
+
+function random() {
+  randomState = (Math.imul(1664525, randomState) + 1013904223) >>> 0;
+  return randomState / 4294967296;
+}
+
+function reset() {
+  minute = 0;
+  accumulator = 0;
+  randomState = 2026;
+  seatedCount = 0;
+  seatingTime = 0;
+  groups = [];
+  tables = Array.from({length: ZONES}, (_, zone) =>
+    [2, 2, 4, 4].map((capacity, index) => ({
+      zone, capacity, group: null,
+      x: zoneX(zone) + 35 + (index % 2) * 61,
+      y: 116 + Math.floor(index / 2) * 82
+    }))
+  );
+}
+
+function spawn(zone, at) {
+  const draw = random();
+  const size = draw < .2 ? 1 : draw < .6 ? 2 : draw < .85 ? 3 : 4;
+  const lane = (random() - .5) * 14;
+  const group = {
+    zone, size, x: center(zone) + lane, y: 402,
+    lane, arrival: at, mealFactor: .75 + random() * .5, state: "arriving",
+    table: null, path: [{x: center(zone) + lane, y: CORRIDOR + lane}]
+  };
+  groups.push(group);
+}
+
+function chooseTable(group) {
+  const range = policy.value === "0" ? 0 : policy.value === "2" ? 7 : Number(radius.value);
+  for (let distance = 0; distance <= range; distance++) {
+    const zones = distance === 0 ? [group.zone] : [group.zone - distance, group.zone + distance];
+    for (const zone of zones) {
+      const available = tables[zone]?.find(table => !table.group && table.capacity >= group.size);
+      if (available) return available;
+    }
+  }
+  return null;
+}
+
+function walk(group, budget) {
+  while (budget > 0 && group.path.length) {
+    const point = group.path[0];
+    const dx = point.x - group.x, dy = point.y - group.y;
+    const distance = Math.hypot(dx, dy);
+    if (distance <= budget) {
+      group.x = point.x;
+      group.y = point.y;
+      group.path.shift();
+      budget -= distance;
+    } else {
+      group.x += (dx / distance) * budget;
+      group.y += (dy / distance) * budget;
+      return false;
+    }
+  }
+  return group.path.length === 0;
+}
+
+function update(dt) {
+  minute += dt;
+  for (let zone = 0; zone < ZONES; zone++) {
+    const rate = BASE_DEMAND * (zone === HOT ? Number(demand.value) : 1);
+    // Poisson arrivals on each fixed simulation step.
+    const limit = Math.exp(-rate * dt);
+    let product = random();
+    while (product > limit) {
+      spawn(zone, minute);
+      product *= random();
+    }
+  }
+
+  for (const group of groups) {
+    if (group.state === "eating" && group.until <= minute) {
+      group.table.group = null;
+      group.table = null;
+      group.state = "leaving";
+      const exitX = group.x < canvas.width / 2 ? 0 : canvas.width;
+      group.path = [{x: group.x, y: CORRIDOR}, {x: exitX, y: CORRIDOR}];
+    }
+    if (group.state === "eating" || group.state === "waiting") continue;
+    if (!walk(group, WALK_SPEED * dt)) continue;
+
+    if (group.state === "arriving") {
+      group.state = "waiting";
+    } else if (group.state === "walking") {
+      group.state = "eating";
+      group.until = minute + Number(meal.value) * group.mealFactor;
+      seatedCount++;
+      seatingTime += minute - group.arrival;
+    } else if (group.state === "leaving") {
+      group.state = "done";
+    }
+  }
+
+  for (const group of groups) {
+    if (group.state !== "waiting") continue;
+    const table = chooseTable(group);
+    if (!table) continue;
+    table.group = group;
+    group.table = table;
+    group.state = "walking";
+    group.path = [{x: table.x, y: group.y}, {x: table.x, y: table.y}];
+  }
+  groups = groups.filter(group => group.state !== "done");
+}
+
+function label(text, x, y, color, size=13, weight=500) {
+  context.fillStyle = color;
+  context.font = weight + " " + size + "px system-ui, sans-serif";
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  context.fillText(text, x, y);
+}
+
+function panel(x, y, width, height, fill, line) {
+  context.beginPath();
+  context.roundRect(x, y, width, height, 9);
+  context.fillStyle = fill;
+  context.fill();
+  if (line) {
+    context.strokeStyle = line;
+    context.stroke();
+  }
+}
+
+const colors = {arriving:"#899992", leaving:"#899992", walking:"#147366",
+                waiting:"#d05228", eating:"#274a76"};
+function draw() {
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  const queues = Array(ZONES).fill(0);
+  let walkers = 0, diners = 0;
+  for (const group of groups) {
+    if (group.state === "waiting") queues[group.zone]++;
+    if (group.state === "walking") walkers++;
+    if (group.state === "eating") diners++;
+  }
+
+  panel(15, 240, 1090, 82, "#e5ede7");
+  for (let zone = 0; zone < ZONES; zone++) {
+    const x = zoneX(zone);
+    panel(x, 36, 130, 198, "#f3f7f3", "#c2d3c9");
+    label("B" + (zone + 1), center(zone), 62, "#183333", 16, 750);
+    panel(x + 10, 360, 110, 57, zone === HOT ? "#ffe2c9" : "#eaf0eb");
+    label(zone === HOT ? "Popular shop" : "Shop " + (zone + 1),
+          center(zone), 377, "#39534b", 12, 700);
+    label(queues[zone] + " waiting", center(zone), 334,
+          queues[zone] ? "#a3431b" : "#557067", 12, queues[zone] ? 700 : 500);
+    for (const table of tables[zone]) {
+      const eating = table.group?.state === "eating";
+      panel(table.x - 23, table.y - 17, 46, 34,
+            eating ? "#b5c9e1" : table.group ? "#cae7d5" : "#fffdf8", "#a6beb2");
+      label(table.capacity, table.x, table.y - (eating ? 23 : 0), "#39534b", 12, 650);
+    }
+  }
+
+  const tracked = groups.find(group => group.zone === HOT && group.state === "walking");
+  if (tracked) {
+    context.beginPath();
+    context.moveTo(tracked.x, tracked.y);
+    for (const point of tracked.path) context.lineTo(point.x, point.y);
+    context.setLineDash([5, 5]);
+    context.strokeStyle = "#2b8472";
+    context.lineWidth = 2;
+    context.stroke();
+    context.setLineDash([]);
+    context.lineWidth = 1;
+  }
+
+  const queueIndex = Array(ZONES).fill(0);
+  for (const group of groups) {
+    const index = group.state === "waiting" ? queueIndex[group.zone]++ : 0;
+    const offsetX = group.state === "waiting" ? (index % 4 - 1.5) * 22 : 0;
+    const offsetY = group.state === "waiting" ? Math.min(Math.floor(index / 4), 4) * 10 + 13 : 0;
+    for (let person = 0; person < group.size; person++) {
+      context.beginPath();
+      context.arc(group.x + offsetX + (person % 2 - .5) * 8,
+                  group.y + offsetY + (Math.floor(person / 2) - .5) * 8, 3.6, 0, Math.PI * 2);
+      context.fillStyle = colors[group.state];
+      context.fill();
+    }
+  }
+
+  byId("clock").textContent = Math.floor(minute) + " min";
+  byId("waiting").textContent = queues.reduce((sum, count) => sum + count, 0);
+  byId("walking").textContent = walkers;
+  byId("seated").textContent = diners;
+  byId("wait").textContent = seatedCount ? (seatingTime / seatedCount).toFixed(1) + " min" : "—";
+}
+
+function updateControls() {
+  byId("radiusText").textContent = radius.value + (radius.value === "1" ? " zone" : " zones");
+  byId("demandText").textContent = demand.value + "×";
+  byId("mealText").textContent = meal.value + " min";
+  radius.disabled = policy.value !== "1";
+}
+
+for (const control of [policy, radius, demand, meal]) {
+  control.addEventListener("input", updateControls);
+}
+running = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const play = byId("play");
+function updatePlayText() { play.textContent = running ? "Pause" : "Play"; }
+play.addEventListener("click", () => {
+  running = !running;
+  updatePlayText();
+});
+byId("reset").addEventListener("click", () => { reset(); draw(); });
+
+reset();
+updateControls();
+updatePlayText();
+let previous = performance.now();
+function frame(now) {
+  if (running) {
+    accumulator += Math.min((now - previous) / 1000, 0.1) * 2.5 * Number(speed.value);
+    while (accumulator >= STEP) {
+      update(STEP);
+      accumulator -= STEP;
+    }
+  }
+  previous = now;
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
